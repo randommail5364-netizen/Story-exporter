@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FanProse Story Exporter
 // @namespace    local.fanprose.exporter
-// @version      0.4.0
+// @version      0.5.0
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/story-exporter/main/fanprose-export.user.js
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/story-exporter/main/fanprose-export.user.js
 // @description  Export a FanProse story (all chapters) to one Markdown file, using your own browser session.
@@ -177,7 +177,7 @@
     const out = [];
     walk(cont, out);
     const body = out.join('\n\n');
-    return { title, body, chars: body.length, pcount: cont.querySelectorAll('p').length };
+    return { title, body, chars: body.length, pcount: cont.querySelectorAll('p').length, gated: !!doc.querySelector('[class*="chapter-body-gate"]') };
   }
 
   function findChapterLinks(doc, base) {
@@ -242,14 +242,18 @@
       if (!confirm('Found ' + links.length + ' links (expected 18). Check the list, then OK to start export, Cancel to stop.')) { log('Cancelled.'); return; }
 
       const storyTitle = (idx.querySelector('h1') || {}).textContent || document.title;
-      const parts = [], failed = [], thin = [], capped = [];
+      const parts = [], failed = [], thin = [], gated = [];
+      let abortGate = false;
       log('» starting');
       for (let i = 0; i < links.length; i++) {
         setStatus('Chapter ' + (i + 1) + '/' + links.length + ': ' + (links[i].label || links[i].url).slice(0, 40));
         try {
           const ch = await getChapter(links[i].url, links[i].label);
           if (ch.chars < 200) thin.push(i + 1);
-          if (ch.pcount >= 100) capped.push(i + 1);
+          if (ch.gated) {
+            gated.push(i + 1);
+            if (i === 0) { abortGate = true; log('STOP: the site is only showing a preview because you are not signed in ("Continue reading - Sign in" gate). Sign in to FanProse in Firefox (a free account; confirm the adult-content setting if it asks), reload this page and run Export again. Nothing was downloaded.'); break; }
+          }
           parts.push('## ' + (ch.title || links[i].label || 'Chapter ' + (i + 1)) + '\n\n' + ch.body);
         } catch (e) {
           failed.push({ n: i + 1, url: links[i].url, err: e.message });
@@ -258,13 +262,14 @@
         }
         if (i < links.length - 1) await sleep(jitter());
       }
+      if (abortGate) return;
       const md = '# ' + storyTitle.trim() + '\n\nSource: ' + location.origin + storyPath() + '\nExported: ' + new Date().toISOString() + '\nChapters: ' + links.length + '\n\n---\n\n' + parts.join('\n\n---\n\n') + '\n';
       const fname = storyPath().split('/').pop() + '.md';
       log('Done. ' + parts.length + '/' + links.length + ' chapters processed, ' + md.length + ' characters.');
       if (failed.length) log('FAILED: ' + failed.map((f) => '#' + f.n + ' (' + f.err + ')').join(', '));
       if (thin.length) log('SUSPICIOUSLY SHORT (check these): ' + thin.join(', '));
-      if (capped.length) log('POSSIBLY TRUNCATED (exactly 100+ paragraphs, may be paginated): ' + capped.join(', '));
-      if (!failed.length && !thin.length && !capped.length) log('No failures detected.');
+      if (gated.length) log('PREVIEW ONLY (sign-in gate shown - session may have expired): chapters ' + gated.join(', '));
+      if (!failed.length && !thin.length && !gated.length) log('No failures detected.');
       download(fname, md);
       addAction('Download again', () => download(fname, md));
       addAction('Copy all text', async () => { outArea.style.display = 'block'; outArea.value = md; log((await copyText(md, outArea)) ? 'Copied to clipboard.' : 'Copy failed - long-press the box, Select all, Copy.'); });
@@ -313,6 +318,7 @@
         R.push('Elements with data-page/chunk/offset/cursor attrs: ' + [...raw.querySelectorAll('*')].filter((e) => [...e.attributes].some((a) => /page|chunk|offset|cursor|total|part/i.test(a.name))).slice(0, 8).map((e) => desc(e) + ' ' + [...e.attributes].filter((a) => /page|chunk|offset|cursor|total|part/i.test(a.name)).map((a) => a.name + '=' + a.value.slice(0, 30)).join(' ')).join(' ; '));
         R.push('JSON-LD: ' + [...d.querySelectorAll('script[type="application/ld+json"]')].map((j) => { try { const o = JSON.parse(j.textContent); const x = Array.isArray(o) ? o[0] : o; return JSON.stringify({ type: x['@type'], keys: Object.keys(x).join('/'), wordCount: x.wordCount, pages: x.numberOfPages, bodyLen: (x.articleBody || x.text || '').length }); } catch (e) { return 'unparsed'; } }).join(' || '));
         R.push('Inline script tags w/ "page" or "chapter" keywords: ' + [...d.querySelectorAll('script:not([src]):not([type="application/ld+json"])')].filter((x) => /nextPage|totalPages|pageCount|chunk|cursor|hasMore/i.test(x.textContent)).map((x) => (x.textContent.match(/.{0,50}(nextPage|totalPages|pageCount|chunk|cursor|hasMore).{0,70}/i) || [''])[0].replace(/\s+/g, ' ')).slice(0, 4).join(' || '));
+        R.push('Sign-in gate present on chapter 1: ' + !!d.querySelector('[class*="chapter-body-gate"]') + ' | sign-in link visible: ' + !!d.querySelector('a[href^="/sign-in"]'));
         const ch = extractChapter(d, links[0].label);
         R.push('Extracted title: ' + ch.title + ' | chars: ' + ch.chars);
         R.push('Text start: ' + ch.body.slice(0, 300).replace(/\n/g, '\\n'));
