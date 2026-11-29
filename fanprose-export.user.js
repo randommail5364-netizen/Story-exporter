@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FanProse Story Exporter
 // @namespace    local.fanprose.exporter
-// @version      0.5.0
+// @version      0.6.0
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/story-exporter/main/fanprose-export.user.js
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/story-exporter/main/fanprose-export.user.js
 // @description  Export a FanProse story (all chapters) to one Markdown file, using your own browser session.
@@ -70,25 +70,31 @@
     throw lastErr;
   }
 
-  // Fallback for client-rendered pages: load in a hidden same-origin iframe and wait for text.
-  function loadInIframe(url, timeout = 20000) {
+  // Load the chapter in a hidden same-origin frame so the page renders as it does for you (signed in),
+  // then wait until the sign-in gate is gone and the paragraph count stops changing.
+  function renderChapter(url, timeout = 30000) {
     return new Promise((resolve, reject) => {
       const f = document.createElement('iframe');
       f.style.cssText = 'position:fixed;left:-9999px;width:800px;height:600px;';
       f.src = url;
       document.body.appendChild(f);
       const t0 = Date.now();
+      let last = -1, stable = 0;
       const iv = setInterval(() => {
         try {
           const d = f.contentDocument;
-          if (d && d.readyState === 'complete' && d.querySelectorAll('p').length > 3) {
-            clearInterval(iv);
-            setTimeout(() => { resolve({ doc: d, done: () => f.remove() }); }, 800);
-          } else if (Date.now() - t0 > timeout) {
-            clearInterval(iv); f.remove(); reject(new Error('iframe timeout'));
+          const timedOut = Date.now() - t0 > timeout;
+          if (!d || !d.body || d.readyState === 'loading') {
+            if (timedOut) { clearInterval(iv); f.remove(); reject(new Error('frame did not load')); }
+            return;
           }
+          const gate = !!d.querySelector('[class*="chapter-body-gate"]');
+          const n = d.querySelectorAll('p').length;
+          if (n === last && n > 3) stable++; else stable = 0;
+          last = n;
+          if ((!gate && stable >= 3) || timedOut) { clearInterval(iv); resolve({ doc: d, done: () => f.remove(), timedOut }); }
         } catch (e) { clearInterval(iv); f.remove(); reject(e); }
-      }, 500);
+      }, 700);
     });
   }
 
@@ -219,9 +225,11 @@
   async function getChapter(url, label) {
     const doc = await fetchDoc(url);
     let ch = extractChapter(doc, label);
-    if (ch.chars < 300) { // probably rendered client-side
-      const { doc: d, done } = await loadInIframe(url);
-      try { ch = extractChapter(d, label); } finally { done(); }
+    if (ch.gated || ch.chars < 300) { // preview only, or rendered client-side: use the fully rendered page
+      try {
+        const { doc: d, done } = await renderChapter(url);
+        try { const c2 = extractChapter(d, label); if (c2.chars >= ch.chars) ch = c2; } finally { done(); }
+      } catch (e) { /* keep the static version; gate/short checks will flag it */ }
     }
     return ch;
   }
@@ -252,7 +260,7 @@
           if (ch.chars < 200) thin.push(i + 1);
           if (ch.gated) {
             gated.push(i + 1);
-            if (i === 0) { abortGate = true; log('STOP: the site is only showing a preview because you are not signed in ("Continue reading - Sign in" gate). Sign in to FanProse in Firefox (a free account; confirm the adult-content setting if it asks), reload this page and run Export again. Nothing was downloaded.'); break; }
+            if (i === 0) { abortGate = true; log('STOP: the site still shows the "Continue reading - Sign in" gate even after the page fully rendered. Open chapter 1 in this browser: if it also stops partway, your account is not allowed to read it yet (sign in again, check account/adult-content settings) and nothing can be exported. If chapter 1 reads fully there, send me a Diagnose report. Nothing was downloaded.'); break; }
           }
           parts.push('## ' + (ch.title || links[i].label || 'Chapter ' + (i + 1)) + '\n\n' + ch.body);
         } catch (e) {
@@ -319,6 +327,14 @@
         R.push('JSON-LD: ' + [...d.querySelectorAll('script[type="application/ld+json"]')].map((j) => { try { const o = JSON.parse(j.textContent); const x = Array.isArray(o) ? o[0] : o; return JSON.stringify({ type: x['@type'], keys: Object.keys(x).join('/'), wordCount: x.wordCount, pages: x.numberOfPages, bodyLen: (x.articleBody || x.text || '').length }); } catch (e) { return 'unparsed'; } }).join(' || '));
         R.push('Inline script tags w/ "page" or "chapter" keywords: ' + [...d.querySelectorAll('script:not([src]):not([type="application/ld+json"])')].filter((x) => /nextPage|totalPages|pageCount|chunk|cursor|hasMore/i.test(x.textContent)).map((x) => (x.textContent.match(/.{0,50}(nextPage|totalPages|pageCount|chunk|cursor|hasMore).{0,70}/i) || [''])[0].replace(/\s+/g, ' ')).slice(0, 4).join(' || '));
         R.push('Sign-in gate present on chapter 1: ' + !!d.querySelector('[class*="chapter-body-gate"]') + ' | sign-in link visible: ' + !!d.querySelector('a[href^="/sign-in"]'));
+        try {
+          await sleep(1500);
+          const rr = await renderChapter(links[0].url);
+          const c2 = extractChapter(rr.doc, links[0].label);
+          R.push('RENDERED chapter 1 in hidden frame: gate=' + c2.gated + ' timedOut=' + rr.timedOut + ' chars=' + c2.chars + ' p-count=' + c2.pcount + ' signed-in marker (/users/ link)=' + !!rr.doc.querySelector('a[href^="/users/"]') + ' sign-in link=' + !!rr.doc.querySelector('a[href^="/sign-in"]'));
+          R.push('Rendered ends with: [' + c2.body.slice(-30).replace(/\n/g, '\\n') + '] ; separators(* * *)=' + (c2.body.match(/^\* \* \*$/gm) || []).length);
+          rr.done();
+        } catch (e) { R.push('Render test failed: ' + e.message); }
         const ch = extractChapter(d, links[0].label);
         R.push('Extracted title: ' + ch.title + ' | chars: ' + ch.chars);
         R.push('Text start: ' + ch.body.slice(0, 300).replace(/\n/g, '\\n'));
