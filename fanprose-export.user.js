@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FanProse Story Exporter
 // @namespace    local.fanprose.exporter
-// @version      0.2.0
+// @version      0.3.0
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/story-exporter/main/fanprose-export.user.js
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/story-exporter/main/fanprose-export.user.js
 // @description  Export a FanProse story (all chapters) to one Markdown file, using your own browser session.
@@ -95,15 +95,22 @@
   const NOISE_SEL = 'script,style,noscript,nav,header,footer,aside,form,iframe,button,svg,select,input,textarea,[role=navigation],[role=banner],[role=complementary],[aria-hidden=true]';
   const NOISE_RE = /(^|[-_\s])(ads?|advert\w*|sponsor\w*|comments?|disqus|sidebar|nav\w*|menu|share|social|footer|related|breadcrumbs?|pagination|cookie\w*|newsletter|toolbar|reactions?)([-_\s]|$)/i;
 
-  function cleanClone(doc) {
+  function cleanDoc(doc) {
     const root = doc.body.cloneNode(true);
-    root.querySelectorAll(NOISE_SEL).forEach((e) => e.remove());
-    root.querySelectorAll('[class],[id]').forEach((e) => {
-      if (e === root) return;
-      const s = (e.getAttribute('class') || '') + ' ' + (e.id || '');
-      if (NOISE_RE.test(s)) e.remove();
-    });
+    root.querySelectorAll('script,style,noscript,svg,iframe,template').forEach((e) => e.remove());
     return root;
+  }
+
+  const INNER_NOISE = 'nav,footer,aside,form,button,select,input,textarea,[role=navigation],[role=complementary]';
+  function pruneNoise(cont) {
+    const total = pTotal(cont) || 1;
+    const small = (e) => pTotal(e) < total * 0.3; // never remove something holding most of the story text
+    cont.querySelectorAll(INNER_NOISE).forEach((e) => { if (e.isConnected && small(e)) e.remove(); });
+    [...cont.querySelectorAll('[class],[id]')].forEach((e) => {
+      if (!e.isConnected) return;
+      const k = (e.getAttribute('class') || '') + ' ' + (e.id || '');
+      if (NOISE_RE.test(k) && small(e)) e.remove();
+    });
   }
 
   function pTotal(el) {
@@ -160,8 +167,9 @@
   }
 
   function extractChapter(doc, fallbackTitle) {
-    const root = cleanClone(doc);
+    const root = cleanDoc(doc);
     const cont = findContainer(root);
+    pruneNoise(cont);
     let title = '';
     const h = cont.querySelector('h1,h2') || root.querySelector('h1');
     if (h) { title = h.textContent.trim(); if (cont.contains(h)) h.remove(); }
@@ -186,6 +194,11 @@
       list.push({ url: u.origin + p, label: (a.textContent || '').replace(/\s+/g, ' ').trim() });
     });
     return list;
+  }
+
+  async function copyText(t, ta) {
+    try { await navigator.clipboard.writeText(t); return true; } catch (e) { /* fall through */ }
+    try { ta.style.display = 'block'; ta.focus(); ta.select(); ta.setSelectionRange(0, t.length); return document.execCommand('copy'); } catch (e) { return false; }
   }
 
   function download(name, text) {
@@ -252,7 +265,7 @@
       if (!failed.length && !thin.length) log('No failures detected.');
       download(fname, md);
       addAction('Download again', () => download(fname, md));
-      addAction('Show text to copy', () => { outArea.style.display = 'block'; outArea.value = md; });
+      addAction('Copy all text', async () => { outArea.style.display = 'block'; outArea.value = md; log((await copyText(md, outArea)) ? 'Copied to clipboard.' : 'Copy failed - long-press the box, Select all, Copy.'); });
     } catch (e) {
       log('Error: ' + e.message);
     } finally { running = false; }
@@ -280,10 +293,13 @@
         const d = await fetchDoc(links[0].url);
         R.push('--- First chapter (static HTML fetch): ' + links[0].url);
         R.push('p count: ' + d.querySelectorAll('p').length + ', body length: ' + d.body.textContent.length);
-        const root = cleanClone(d), cont = findContainer(root);
+        const root = cleanDoc(d), cont = findContainer(root);
         const chain = []; let e = cont;
         while (e && e !== root && chain.length < 6) { chain.push(e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') + (e.className && typeof e.className === 'string' ? '.' + e.className.trim().split(/\s+/).slice(0, 3).join('.') : '')); e = e.parentElement; }
         R.push('Chosen container (inner->outer): ' + chain.join(' < '));
+        const ps = [...root.querySelectorAll('p')].sort((a, b) => b.textContent.length - a.textContent.length);
+        if (ps[0]) { const c2 = []; let q = ps[0]; while (q && c2.length < 8) { c2.push(q.tagName.toLowerCase() + (q.id ? '#' + q.id : '') + (typeof q.className === 'string' && q.className ? '.' + q.className.trim().split(/\s+/).slice(0, 3).join('.') : '')); q = q.parentElement; } R.push('Longest <p> ancestors: ' + c2.join(' < ')); }
+        R.push('Container p-text chars: ' + pTotal(cont) + ', total p-text: ' + pTotal(root));
         const ch = extractChapter(d, links[0].label);
         R.push('Extracted title: ' + ch.title + ' | chars: ' + ch.chars);
         R.push('Text start: ' + ch.body.slice(0, 300).replace(/\n/g, '\\n'));
@@ -294,9 +310,9 @@
       }
     } catch (e) { R.push('ERROR: ' + e.message); }
     const text = R.join('\n');
-    log('Diagnostic complete. Tap "Show / copy report", select all, copy, paste it to Claude.');
+    log('Diagnostic complete. Tap "Select all + copy", then paste it to Claude.');
     outArea.style.display = 'block'; outArea.value = text;
-    addAction('Select all', () => { outArea.focus(); outArea.select(); });
+    addAction('Select all + copy', async () => { outArea.focus(); outArea.select(); log((await copyText(text, outArea)) ? 'Copied to clipboard.' : 'Copy failed - long-press the box, Copy.'); });
     running = false;
   };
 })();
