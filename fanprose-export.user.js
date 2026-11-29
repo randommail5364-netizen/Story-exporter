@@ -1,0 +1,302 @@
+// ==UserScript==
+// @name         FanProse Story Exporter
+// @namespace    local.fanprose.exporter
+// @version      0.2.0
+// @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/story-exporter/main/fanprose-export.user.js
+// @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/story-exporter/main/fanprose-export.user.js
+// @description  Export a FanProse story (all chapters) to one Markdown file, using your own browser session.
+// @match        https://fanprose.com/*
+// @match        https://www.fanprose.com/*
+// @run-at       document-end
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  'use strict';
+  try { if (!sessionStorage.getItem('fpx')) { sessionStorage.setItem('fpx', '1'); alert('Exporter started'); } } catch (e) {}
+  window.addEventListener('error', (e) => alert('Error: ' + e.message + ' (line ' + e.lineno + ')'));
+
+  const DELAY_MIN = 1500, DELAY_MAX = 2800; // polite pause between chapter requests (ms)
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const jitter = () => DELAY_MIN + Math.random() * (DELAY_MAX - DELAY_MIN);
+
+  // ---------- UI ----------
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;right:8px;bottom:100px;z-index:2147483647;font:14px sans-serif;max-width:92vw;';
+  const mkBtn = (t) => {
+    const b = document.createElement('button');
+    b.textContent = t;
+    b.style.cssText = 'display:block;margin:4px 0 0 auto;padding:10px 14px;background:#222;color:#fff;border:1px solid #888;border-radius:8px;font-size:15px;';
+    return b;
+  };
+  const exportBtn = mkBtn('Export Story');
+  const diagBtn = mkBtn('Diagnose');
+  const panel = document.createElement('div');
+  panel.style.cssText = 'display:none;background:#fff;color:#000;border:2px solid #222;border-radius:8px;padding:8px;margin-bottom:4px;max-height:60vh;overflow:auto;';
+  const logEl = document.createElement('pre');
+  logEl.style.cssText = 'white-space:pre-wrap;word-break:break-word;margin:0;font:12px monospace;';
+  const outArea = document.createElement('textarea');
+  outArea.style.cssText = 'display:none;width:80vw;height:30vh;font:11px monospace;';
+  const actions = document.createElement('div');
+  panel.append(logEl, outArea, actions);
+  box.append(panel, exportBtn, diagBtn);
+  const mount = () => { if (!box.isConnected) (document.body || document.documentElement).appendChild(box); };
+  mount(); setInterval(mount, 1000);
+
+  const log = (m) => { panel.style.display = 'block'; logEl.textContent += m + '\n'; panel.scrollTop = panel.scrollHeight; };
+  const setStatus = (m) => { panel.style.display = 'block'; const l = logEl.textContent.split('\n'); l[l.length - 1] === '' && l.pop(); const idx = l.findIndex((x) => x.startsWith('» ')); if (idx >= 0) l[idx] = '» ' + m; else l.push('» ' + m); logEl.textContent = l.join('\n') + '\n'; };
+  const clearUI = () => { logEl.textContent = ''; actions.textContent = ''; outArea.style.display = 'none'; outArea.value = ''; };
+  const addAction = (label, fn) => { const b = mkBtn(label); b.style.margin = '6px 6px 0 0'; b.style.display = 'inline-block'; b.onclick = fn; actions.appendChild(b); };
+
+  // ---------- helpers ----------
+  function storyPath() {
+    const seg = location.pathname.split('/').filter(Boolean);
+    return '/' + seg.slice(0, 2).join('/'); // /stories/<slug>
+  }
+
+  async function fetchDoc(url) {
+    let lastErr;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const r = await fetch(url, { credentials: 'include', headers: { Accept: 'text/html' } });
+      if (r.status === 429 || r.status === 403) {
+        lastErr = new Error('HTTP ' + r.status + ' (site restriction / rate limit)');
+        if (attempt === 0) { await sleep(8000); continue; }
+        throw lastErr;
+      }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const html = await r.text();
+      return new DOMParser().parseFromString(html, 'text/html');
+    }
+    throw lastErr;
+  }
+
+  // Fallback for client-rendered pages: load in a hidden same-origin iframe and wait for text.
+  function loadInIframe(url, timeout = 20000) {
+    return new Promise((resolve, reject) => {
+      const f = document.createElement('iframe');
+      f.style.cssText = 'position:fixed;left:-9999px;width:800px;height:600px;';
+      f.src = url;
+      document.body.appendChild(f);
+      const t0 = Date.now();
+      const iv = setInterval(() => {
+        try {
+          const d = f.contentDocument;
+          if (d && d.readyState === 'complete' && d.querySelectorAll('p').length > 3) {
+            clearInterval(iv);
+            setTimeout(() => { resolve({ doc: d, done: () => f.remove() }); }, 800);
+          } else if (Date.now() - t0 > timeout) {
+            clearInterval(iv); f.remove(); reject(new Error('iframe timeout'));
+          }
+        } catch (e) { clearInterval(iv); f.remove(); reject(e); }
+      }, 500);
+    });
+  }
+
+  const NOISE_SEL = 'script,style,noscript,nav,header,footer,aside,form,iframe,button,svg,select,input,textarea,[role=navigation],[role=banner],[role=complementary],[aria-hidden=true]';
+  const NOISE_RE = /(^|[-_\s])(ads?|advert\w*|sponsor\w*|comments?|disqus|sidebar|nav\w*|menu|share|social|footer|related|breadcrumbs?|pagination|cookie\w*|newsletter|toolbar|reactions?)([-_\s]|$)/i;
+
+  function cleanClone(doc) {
+    const root = doc.body.cloneNode(true);
+    root.querySelectorAll(NOISE_SEL).forEach((e) => e.remove());
+    root.querySelectorAll('[class],[id]').forEach((e) => {
+      if (e === root) return;
+      const s = (e.getAttribute('class') || '') + ' ' + (e.id || '');
+      if (NOISE_RE.test(s)) e.remove();
+    });
+    return root;
+  }
+
+  function pTotal(el) {
+    let n = 0;
+    el.querySelectorAll('p').forEach((p) => { n += p.textContent.trim().length; });
+    return n;
+  }
+
+  function findContainer(root) {
+    const els = [root, ...root.querySelectorAll('article,main,section,div')];
+    let max = 0;
+    const totals = els.map((e) => { const t = pTotal(e); if (t > max) max = t; return t; });
+    if (max < 200) return root.querySelector('article,[itemprop=articleBody],main') || root;
+    let best = null, bestSize = Infinity;
+    els.forEach((e, i) => {
+      if (totals[i] >= max * 0.9) {
+        const size = e.getElementsByTagName('*').length;
+        if (size < bestSize) { best = e; bestSize = size; }
+      }
+    });
+    return best || root;
+  }
+
+  function inline(node) {
+    let s = '';
+    node.childNodes.forEach((c) => {
+      if (c.nodeType === 3) s += c.textContent.replace(/\s+/g, ' ');
+      else if (c.nodeType === 1) {
+        const t = c.tagName;
+        if (t === 'BR') s += '\n';
+        else if (t === 'EM' || t === 'I') { const x = inline(c).trim(); s += x ? '*' + x + '*' : ''; }
+        else if (t === 'STRONG' || t === 'B') { const x = inline(c).trim(); s += x ? '**' + x + '**' : ''; }
+        else if (t === 'IMG') { /* skip */ }
+        else s += inline(c);
+      }
+    });
+    return s;
+  }
+
+  const BLOCK_DESC = 'p,hr,h1,h2,h3,h4,h5,h6,blockquote,ul,ol';
+  function walk(el, out) {
+    el.childNodes.forEach((c) => {
+      if (c.nodeType === 3) { const t = c.textContent.replace(/\s+/g, ' ').trim(); if (t) out.push(t); return; }
+      if (c.nodeType !== 1) return;
+      const t = c.tagName;
+      if (t === 'P') { const x = inline(c).replace(/[ \t]+\n/g, '\n').trim(); if (x) out.push(x); }
+      else if (/^H[1-6]$/.test(t)) { const x = inline(c).trim(); if (x) out.push('### ' + x); }
+      else if (t === 'HR') out.push('---');
+      else if (t === 'BLOCKQUOTE') { const x = inline(c).trim(); if (x) out.push(x.split('\n').map((l) => '> ' + l).join('\n')); }
+      else if (t === 'UL' || t === 'OL') { c.querySelectorAll('li').forEach((li) => { const x = inline(li).trim(); if (x) out.push('- ' + x); }); }
+      else if (c.querySelector(BLOCK_DESC)) walk(c, out);
+      else { const x = inline(c).replace(/[ \t]+\n/g, '\n').trim(); if (x) out.push(x); }
+    });
+  }
+
+  function extractChapter(doc, fallbackTitle) {
+    const root = cleanClone(doc);
+    const cont = findContainer(root);
+    let title = '';
+    const h = cont.querySelector('h1,h2') || root.querySelector('h1');
+    if (h) { title = h.textContent.trim(); if (cont.contains(h)) h.remove(); }
+    if (!title) title = fallbackTitle || (doc.title || '').trim();
+    const out = [];
+    walk(cont, out);
+    const body = out.join('\n\n');
+    return { title, body, chars: body.length };
+  }
+
+  function findChapterLinks(doc, base) {
+    const sp = storyPath();
+    const seen = new Set(), list = [];
+    doc.querySelectorAll('a[href]').forEach((a) => {
+      let u;
+      try { u = new URL(a.getAttribute('href'), base); } catch (e) { return; }
+      if (u.origin !== location.origin) return;
+      const p = u.pathname.replace(/\/+$/, '');
+      if (!p.startsWith(sp + '/') || p === sp) return;
+      if (seen.has(p)) return;
+      seen.add(p);
+      list.push({ url: u.origin + p, label: (a.textContent || '').replace(/\s+/g, ' ').trim() });
+    });
+    return list;
+  }
+
+  function download(name, text) {
+    const blob = new Blob(['﻿' + text], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click();
+    setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 4000);
+  }
+
+  async function getIndexDoc() {
+    const sp = storyPath();
+    if (location.pathname.replace(/\/+$/, '') === sp) return document;
+    return fetchDoc(location.origin + sp);
+  }
+
+  async function getChapter(url, label) {
+    const doc = await fetchDoc(url);
+    let ch = extractChapter(doc, label);
+    if (ch.chars < 300) { // probably rendered client-side
+      const { doc: d, done } = await loadInIframe(url);
+      try { ch = extractChapter(d, label); } finally { done(); }
+    }
+    return ch;
+  }
+
+  // ---------- Export ----------
+  let running = false;
+  exportBtn.onclick = async () => {
+    if (running) return;
+    running = true; clearUI();
+    try {
+      if (!/^\/stories\/[^/]+/.test(location.pathname)) { log('Open the story page (https://fanprose.com/stories/eleven-to-one) first.'); return; }
+      log('Finding chapters...');
+      const idx = await getIndexDoc();
+      const links = findChapterLinks(idx, location.href);
+      log('Found ' + links.length + ' candidate chapter links (expected 18).');
+      links.forEach((l, i) => log((i + 1) + '. ' + (l.label || '(no label)').slice(0, 60) + '  ' + new URL(l.url).pathname));
+      if (!links.length) { log('No chapters found. Run Diagnose and send me the report.'); return; }
+      if (!confirm('Found ' + links.length + ' links (expected 18). Check the list, then OK to start export, Cancel to stop.')) { log('Cancelled.'); return; }
+
+      const storyTitle = (idx.querySelector('h1') || {}).textContent || document.title;
+      const parts = [], failed = [], thin = [];
+      log('» starting');
+      for (let i = 0; i < links.length; i++) {
+        setStatus('Chapter ' + (i + 1) + '/' + links.length + ': ' + (links[i].label || links[i].url).slice(0, 40));
+        try {
+          const ch = await getChapter(links[i].url, links[i].label);
+          if (ch.chars < 200) thin.push(i + 1);
+          parts.push('## ' + (ch.title || links[i].label || 'Chapter ' + (i + 1)) + '\n\n' + ch.body);
+        } catch (e) {
+          failed.push({ n: i + 1, url: links[i].url, err: e.message });
+          parts.push('## Chapter ' + (i + 1) + ' [FAILED TO DOWNLOAD]\n\n' + links[i].url);
+          if (/429|403/.test(e.message)) { log('Blocked by site (' + e.message + '). Stopping to respect restrictions.'); break; }
+        }
+        if (i < links.length - 1) await sleep(jitter());
+      }
+      const md = '# ' + storyTitle.trim() + '\n\nSource: ' + location.origin + storyPath() + '\nExported: ' + new Date().toISOString() + '\nChapters: ' + links.length + '\n\n---\n\n' + parts.join('\n\n---\n\n') + '\n';
+      const fname = storyPath().split('/').pop() + '.md';
+      log('Done. ' + parts.length + '/' + links.length + ' chapters processed, ' + md.length + ' characters.');
+      if (failed.length) log('FAILED: ' + failed.map((f) => '#' + f.n + ' (' + f.err + ')').join(', '));
+      if (thin.length) log('SUSPICIOUSLY SHORT (check these): ' + thin.join(', '));
+      if (!failed.length && !thin.length) log('No failures detected.');
+      download(fname, md);
+      addAction('Download again', () => download(fname, md));
+      addAction('Show text to copy', () => { outArea.style.display = 'block'; outArea.value = md; });
+    } catch (e) {
+      log('Error: ' + e.message);
+    } finally { running = false; }
+  };
+
+  // ---------- Diagnostic ----------
+  diagBtn.onclick = async () => {
+    if (running) return;
+    running = true; clearUI();
+    const R = [];
+    try {
+      R.push('URL: ' + location.href);
+      R.push('Title: ' + document.title);
+      R.push('Generator meta: ' + ((document.querySelector('meta[name=generator]') || {}).content || 'none'));
+      R.push('Has __NEXT_DATA__: ' + !!document.getElementById('__NEXT_DATA__') + ' | astro-island: ' + !!document.querySelector('astro-island') + ' | JSON-LD: ' + document.querySelectorAll('script[type="application/ld+json"]').length);
+      const idx = await getIndexDoc();
+      const links = findChapterLinks(idx, location.href);
+      R.push('Chapter-like links: ' + links.length);
+      links.forEach((l, i) => R.push((i + 1) + '. [' + l.label.slice(0, 50) + '] ' + new URL(l.url).pathname));
+      const allA = [...idx.querySelectorAll('a[href]')].map((a) => a.getAttribute('href')).filter((h) => h && !h.startsWith('#'));
+      R.push('All distinct hrefs on index (' + new Set(allA).size + '), first 40:');
+      [...new Set(allA)].slice(0, 40).forEach((h) => R.push('  ' + h.slice(0, 100)));
+      if (links.length) {
+        await sleep(1500);
+        const d = await fetchDoc(links[0].url);
+        R.push('--- First chapter (static HTML fetch): ' + links[0].url);
+        R.push('p count: ' + d.querySelectorAll('p').length + ', body length: ' + d.body.textContent.length);
+        const root = cleanClone(d), cont = findContainer(root);
+        const chain = []; let e = cont;
+        while (e && e !== root && chain.length < 6) { chain.push(e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') + (e.className && typeof e.className === 'string' ? '.' + e.className.trim().split(/\s+/).slice(0, 3).join('.') : '')); e = e.parentElement; }
+        R.push('Chosen container (inner->outer): ' + chain.join(' < '));
+        const ch = extractChapter(d, links[0].label);
+        R.push('Extracted title: ' + ch.title + ' | chars: ' + ch.chars);
+        R.push('Text start: ' + ch.body.slice(0, 300).replace(/\n/g, '\\n'));
+        R.push('Text end: ' + ch.body.slice(-300).replace(/\n/g, '\\n'));
+        R.push('Separators seen (--- count): ' + (ch.body.match(/^---$/gm) || []).length);
+        R.push('Headings in container: ' + [...cont.querySelectorAll('h1,h2,h3')].map((h) => h.tagName + ':' + h.textContent.trim().slice(0, 40)).join(' | '));
+        R.push('Next/prev links: ' + [...d.querySelectorAll('a[rel=next],a[rel=prev]')].map((a) => a.rel + '=' + a.getAttribute('href')).join(', '));
+      }
+    } catch (e) { R.push('ERROR: ' + e.message); }
+    const text = R.join('\n');
+    log('Diagnostic complete. Tap "Show / copy report", select all, copy, paste it to Claude.');
+    outArea.style.display = 'block'; outArea.value = text;
+    addAction('Select all', () => { outArea.focus(); outArea.select(); });
+    running = false;
+  };
+})();
